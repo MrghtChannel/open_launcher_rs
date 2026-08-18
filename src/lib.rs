@@ -697,12 +697,13 @@ mod tests {
         let mut launcher = make_test_launcher(dir.path());
 
         let custom_auth = auth::Auth::new(
-            "mojang".to_string(),
-            "{}".to_string(),
-            "TestPlayer".to_string(),
-            "test-uuid-1234".to_string(),
-            "test-token-5678".to_string(),
-        );
+            "TestPlayer",
+            "636da1d3-5e80-3b00-aae0-fcd8333f9234",
+            "test-token-5678",
+            "mojang",
+            "{}",
+        )
+        .unwrap();
         launcher.auth(custom_auth);
 
         launcher.authlib_injector_jvm_arg = Some(
@@ -710,7 +711,7 @@ mod tests {
         );
 
         assert_eq!(launcher.auth.username, "TestPlayer");
-        assert_eq!(launcher.auth.uuid, "test-uuid-1234");
+        assert_eq!(launcher.auth.uuid, "636da1d35e803b00aae0fcd8333f9234");
         assert_eq!(launcher.auth.access_token, "test-token-5678");
     }
 
