@@ -7,13 +7,6 @@ pub struct Auth {
 }
 
 impl Auth {
-    /// Create a new Auth object
-    /// # Arguments
-    /// * `user_type` - The type of user (mojang or msa)
-    /// * `user_properties` - The user properties (json string)
-    /// * `username` - The username of the user
-    /// * `uuid` - The uuid of the user
-    /// * `access_token` - The access token of the user
     pub fn new(
         user_type: String,
         user_properties: String,
@@ -48,13 +41,6 @@ pub struct OfflineAuth {
 }
 
 impl OfflineAuth {
-    /// Create an offline Auth object from a username
-    /// # Arguments
-    /// * `username` - The username of the user
-    /// # Example
-    /// ```
-    /// let auth = OfflineAuth::new("Player");
-    /// ```
     pub fn new(username: &str) -> Auth {
         let mut uuid = md5::compute(username.as_bytes());
         uuid[6] &= 0x0f;

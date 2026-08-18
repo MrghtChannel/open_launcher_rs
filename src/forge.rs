@@ -200,11 +200,9 @@ pub(crate) async fn post_process(
             continue;
         }
 
-        // Add processor jar to classpath
         let mut classpath = classpath.clone();
         classpath.push(serde_json::Value::String(jar.to_string()));
 
-        // Find main class from jar manifest
         let main_class = {
             let jar_path = game_dir.join("libraries").join(get_lib_path(jar));
             let mut jar = zip::ZipArchive::new(std::fs::File::open(jar_path)?)?;
@@ -220,7 +218,6 @@ pub(crate) async fn post_process(
             main_class.unwrap()
         };
 
-        // Run the processor
         let mut command = Command::new(java_executable);
         command.arg("-cp");
         command.arg(get_libraries_classpath(game_dir, &classpath).join(
@@ -235,12 +232,10 @@ pub(crate) async fn post_process(
             let arg = arg.as_str().unwrap();
             let mut arg = arg.to_string();
 
-            // Replace fields in args
             for (key, value) in fields.iter() {
                 arg = arg.replace(&format!("{{{}}}", key), value);
             }
 
-            // Check for library references
             if arg.starts_with("[") && arg.ends_with("]") {
                 let arg = arg.trim_start_matches('[').trim_end_matches(']');
                 let arg = serde_json::Value::String(arg.to_string());
@@ -261,7 +256,6 @@ pub(crate) async fn post_process(
             return Err("Processor failed".into());
         }
 
-        // Check outputs
         if !check_outputs(proc, game_dir, &fields) {
             return Err("Processor failed".into());
         }

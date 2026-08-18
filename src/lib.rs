@@ -8,6 +8,7 @@ use std::{
 use tokio::{fs, sync::broadcast};
 
 pub mod auth;
+pub mod authlib_injector;
 pub mod instances;
 pub mod version;
 
@@ -17,7 +18,6 @@ mod forge;
 mod libraries;
 mod utils;
 
-/// The `Launcher` struct is the main struct of the package. It is used to configure and launch a Minecraft game.
 pub struct Launcher {
     game_dir: PathBuf,
     game_dir_str: String,
@@ -30,6 +30,7 @@ pub struct Launcher {
     progress: events::Progress,
     progress_sender: broadcast::Sender<events::Progress>,
     progress_receiver: broadcast::Receiver<events::Progress>,
+    authlib_injector_jvm_arg: Option<String>,
 }
 
 fn process_jvm_args(args: &mut Vec<String>, jvm_args: serde_json::Value) {
@@ -212,24 +213,6 @@ fn arg(args: &mut Vec<String>, arg: &str, ignore_checks: bool) {
 }
 
 impl Launcher {
-    /// Create a new `Launcher` instance.
-    /// # Arguments
-    /// * `game_dir` - The directory where the game files will be stored.
-    /// * `java_executable` - The path to the Java executable (e.g. `java` for linux, `java.exe` for windows).
-    /// * `version` - The version of Minecraft to launch. (`version::Version` struct)
-    /// # Example
-    /// ```
-    /// use open_launcher::{auth, version, Launcher};
-    /// let mut launcher = Launcher::new(
-    ///     "/home/user/.open_launcher",
-    ///     "/usr/bin/java",
-    ///     version::Version {
-    ///         minecraft_version: "1.20.2".to_string(),
-    ///         loader: Some("quilt".to_string()),
-    ///         loader_version: Some("0.25.0".to_string()),
-    ///     }
-    /// );
-    /// ```
     pub async fn new(game_dir: &str, java_executable: &str, version: version::Version) -> Self {
         let game_dir = game_dir.replace("/", std::path::MAIN_SEPARATOR_STR);
         let game_dir = std::path::Path::new(&game_dir);
@@ -263,61 +246,22 @@ impl Launcher {
             },
             progress_sender,
             progress_receiver,
+            authlib_injector_jvm_arg: None,
         }
     }
 
-    /// Set the Java executable to use when launching the game.
-    ///
-    /// The executable can be located anywhere on the computer. For example,
-    /// a launcher UI may let the user select `D:\\Launcher\\Runtime\\Java 21\\bin\\java.exe`.
-    ///
-    /// # Arguments
-    /// * `java_executable` - Absolute or relative path to `java` / `java.exe`.
     pub fn set_java_executable(&mut self, java_executable: impl AsRef<std::path::Path>) {
         self.java_executable = java_executable.as_ref().to_path_buf();
     }
 
-    /// Add a jvm argument to the launch command.
-    /// # Arguments
-    /// * `arg` - The argument to add.
-    /// # Example
-    /// ```
-    /// launcher.jvm_arg("-Xmx2G");
-    /// ```
     pub fn jvm_arg(&mut self, arg: &str) {
         self.args.push(arg.to_string());
     }
 
-    /// Add a game argument to the launch command.
-    /// # Arguments
-    /// * `arg` - The argument to add.
-    /// # Example
-    /// ```
-    /// launcher.arg("--demo");
-    /// ```
     pub fn arg(&mut self, arg: &str) {
         self.game_args.push(arg.to_string());
     }
 
-    /// Set the authentication details.
-    /// # Arguments
-    /// * `auth` - The authentication details.
-    /// # Example
-    /// Online auth:
-    /// ```
-    /// launcher.auth(auth::Auth::new(
-    ///     username: "username".to_string(),
-    ///     uuid: "uuid".to_string(),
-    ///     access_token: "access_token".to_string(),
-    ///     user_type: "msa".to_string(),
-    ///     user_properties: "{}".to_string(),
-    /// ));
-    /// ```
-    /// # Example
-    /// Offline auth:
-    /// ```
-    /// launcher.auth(auth::OfflineAuth::new("username"));
-    /// ```
     pub fn auth(&mut self, auth: auth::Auth) {
         self.auth = auth;
     }
@@ -365,19 +309,26 @@ impl Launcher {
         }
     }
 
-    /// Get the command to launch the game.
-    /// # Returns
-    /// * `Result<Command, Box<dyn std::error::Error + Send + Sync>>` - The command to launch the game.
-    /// # Example
-    /// ```
-    /// let command = launcher.command().unwrap();
-    /// ```
+    pub async fn enable_authlib_injector(
+        &mut self,
+        config: authlib_injector::AuthlibInjectorConfig,
+    ) -> Result<(), authlib_injector::AuthlibInjectorError> {
+        let jar_path = authlib_injector::ensure_latest(&config).await?;
+        let jvm_args = authlib_injector::javaagent_args(&jar_path, &config.auth_server);
+        self.authlib_injector_jvm_arg = Some(jvm_args.into_iter().next().unwrap());
+        Ok(())
+    }
+
     pub fn command(&mut self) -> Result<Command, Box<dyn Error + Send + Sync>> {
         if self.version.profile.is_null() {
             return Err("Please install a version before launching".into());
         }
 
-        let mut args = self.args.clone();
+        let mut args: Vec<String> = Vec::new();
+        if let Some(ref agent_arg) = self.authlib_injector_jvm_arg {
+            args.push(agent_arg.clone());
+        }
+        args.extend(self.args.iter().cloned());
 
         let classpath_separator = match std::env::consts::OS {
             "windows" => ";",
@@ -415,7 +366,6 @@ impl Launcher {
             }
         }
 
-        // JVM args
         process_jvm_args(&mut args, self.version.profile["arguments"]["jvm"].clone());
         if self.version.modded_profile.is_object()
             && self
@@ -431,24 +381,12 @@ impl Launcher {
             );
         }
 
-        // Misc
         arg(&mut args, "-XX:-UseAdaptiveSizePolicy", false);
         arg(&mut args, "-XX:-OmitStackTraceInFastThrow", false);
-        arg(
-            &mut args,
-            "-Dfml.ignoreInvalidMinecraftCertificates=true",
-            false,
-        );
+        arg(&mut args, "-Dfml.ignoreInvalidMinecraftCertificates=true", false);
         arg(&mut args, "-Dfml.ignorePatchDiscrepancies=true", false);
+        arg(&mut args, &format!("-Djava.library.path=${{natives_directory}}"), false);
 
-        // Natives
-        arg(
-            &mut args,
-            &format!("-Djava.library.path=${{natives_directory}}",),
-            false,
-        );
-
-        // Main class
         if self.version.modded_profile.is_object() {
             arg(
                 &mut args,
@@ -463,7 +401,6 @@ impl Launcher {
             );
         }
 
-        // Game args
         for garg in self.game_args.clone() {
             arg(&mut args, garg.as_str(), false);
         }
@@ -475,7 +412,6 @@ impl Launcher {
             .unwrap()
             .contains_key("minecraftArguments")
         {
-            // LEGACY
             if self.version.modded_profile.is_object()
                 && self
                     .version
@@ -525,10 +461,7 @@ impl Launcher {
 
         let mut fields = self.features.clone();
         fields.insert("classpath".to_string(), classpath.join(classpath_separator));
-        fields.insert(
-            "classpath_separator".to_string(),
-            classpath_separator.to_string(),
-        );
+        fields.insert("classpath_separator".to_string(), classpath_separator.to_string());
         fields.insert(
             "natives_directory".to_string(),
             if self.version.id.split('.').collect::<Vec<&str>>()[1]
@@ -548,12 +481,7 @@ impl Launcher {
         );
         fields.insert(
             "library_directory".to_string(),
-            self.game_dir
-                .clone()
-                .join("libraries")
-                .to_str()
-                .unwrap()
-                .to_string(),
+            self.game_dir.clone().join("libraries").to_str().unwrap().to_string(),
         );
         fields.insert("launcher_name".to_string(), "open_launcher".to_string());
         fields.insert(
@@ -575,29 +503,19 @@ impl Launcher {
             self.version.profile["assets"].as_str().unwrap().to_string(),
         );
         fields.insert("auth_uuid".to_string(), self.auth.uuid.clone());
-        fields.insert(
-            "auth_access_token".to_string(),
-            self.auth.access_token.clone(),
-        );
+        fields.insert("auth_access_token".to_string(), self.auth.access_token.clone());
         fields.insert("user_type".to_string(), self.auth.user_type.clone());
         fields.insert(
             "version_type".to_string(),
             self.version.profile["type"].as_str().unwrap().to_string(),
         );
-        fields.insert(
-            "user_properties".to_string(),
-            self.auth.user_properties.clone(),
-        );
+        fields.insert("user_properties".to_string(), self.auth.user_properties.clone());
         fields.insert(
             "game_assets".to_string(),
             if self.version.profile["assets"] == "legacy"
                 || self.version.profile["assets"] == "pre-1.6"
             {
-                self.game_dir
-                    .join("resources")
-                    .to_str()
-                    .unwrap()
-                    .to_string()
+                self.game_dir.join("resources").to_str().unwrap().to_string()
             } else {
                 self.game_dir.join("assets").to_str().unwrap().to_string()
             },
@@ -606,9 +524,7 @@ impl Launcher {
         fields.insert("clientid".to_string(), "0".to_string());
         fields.insert("auth_xuid".to_string(), "0".to_string());
 
-        // Replace fields
         let mut final_args = vec![];
-
         for arg in args {
             let mut arg = arg.clone();
             for (key, value) in &fields {
@@ -617,7 +533,6 @@ impl Launcher {
             final_args.push(arg);
         }
 
-        // Features
         if self.features.contains_key("is_demo_user") && self.features["is_demo_user"] == "true" {
             arg(&mut final_args, "--demo", false);
         }
@@ -644,20 +559,14 @@ impl Launcher {
         if self.features.contains_key("is_quick_play_singleplayer") {
             arg(
                 &mut final_args,
-                &format!(
-                    "--quickPlaySingleplayer {}",
-                    self.features["quickPlaySingleplayer"]
-                ),
+                &format!("--quickPlaySingleplayer {}", self.features["quickPlaySingleplayer"]),
                 false,
             );
         }
         if self.features.contains_key("is_quick_play_multiplayer") {
             arg(
                 &mut final_args,
-                &format!(
-                    "--quickPlayMultiplayer {}",
-                    self.features["quickPlayMultiplayer"]
-                ),
+                &format!("--quickPlayMultiplayer {}", self.features["quickPlayMultiplayer"]),
                 false,
             );
         }
@@ -669,7 +578,6 @@ impl Launcher {
             );
         }
 
-        // Command
         let mut command = Command::new(&self.java_executable);
         command.args(final_args);
         command.current_dir(self.game_dir.clone());
@@ -677,11 +585,152 @@ impl Launcher {
         Ok(command)
     }
 
-    /// Launch the game.
-    /// # Returns
-    /// * `Result<Child, Box<dyn std::error::Error + Send + Sync>>` - The child process of the game.
     pub fn launch(&mut self) -> Result<Child, Box<dyn Error + Send + Sync>> {
         let mut command: Command = self.command()?;
         Ok(command.spawn().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_launcher(tmp_dir: &std::path::Path) -> Launcher {
+        use tokio::sync::broadcast;
+
+        let (progress_sender, progress_receiver) = broadcast::channel(16);
+
+        let profile = serde_json::json!({
+            "id": "1.20.2",
+            "type": "release",
+            "assets": "17",
+            "mainClass": "net.minecraft.client.main.Main",
+            "minimumLauncherVersion": "21",
+            "arguments": {
+                "jvm": [],
+                "game": []
+            },
+            "libraries": []
+        });
+
+        Launcher {
+            game_dir: tmp_dir.to_path_buf(),
+            game_dir_str: tmp_dir.to_str().unwrap().to_string(),
+            java_executable: PathBuf::from("java"),
+            version: version::InternalVersion {
+                id: "1.20.2".to_string(),
+                loader_version: "".to_string(),
+                profile,
+                modded_profile: serde_json::Value::Null,
+                forge: version::ForgeVersion {
+                    enabled: false,
+                    combined: "".to_string(),
+                    version_path: PathBuf::new(),
+                    install_profile: serde_json::Value::Null,
+                    legacy: false,
+                },
+                neoforge: version::NeoForgeVersion {
+                    enabled: false,
+                    combined: "".to_string(),
+                    version_path: PathBuf::new(),
+                },
+                fabric: version::FabricVersion {
+                    enabled: false,
+                    combined: "".to_string(),
+                    version_path: PathBuf::new(),
+                },
+                quilt: version::QuiltVersion {
+                    enabled: false,
+                    combined: "".to_string(),
+                    version_path: PathBuf::new(),
+                },
+            },
+            args: Vec::new(),
+            game_args: Vec::new(),
+            auth: auth::Auth::default(),
+            features: HashMap::new(),
+            progress: events::Progress {
+                task: "".to_string(),
+                file: "".to_string(),
+                current: 0,
+                total: 0,
+            },
+            progress_sender,
+            progress_receiver,
+            authlib_injector_jvm_arg: None,
+        }
+    }
+
+    #[test]
+    fn test_no_javaagent_without_authlib_injector() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launcher = make_test_launcher(dir.path());
+
+        let cmd = launcher.command().unwrap();
+        let args: Vec<_> = cmd.get_args().collect();
+        let has_agent = args.iter().any(|a| a.to_string_lossy().starts_with("-javaagent:"));
+        assert!(!has_agent);
+    }
+
+    #[test]
+    fn test_javaagent_is_first_jvm_arg() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launcher = make_test_launcher(dir.path());
+
+        let fake_agent = "-javaagent:/opt/launcher/authlib-injector-1.2.8.jar=https://auth.example.com";
+        launcher.authlib_injector_jvm_arg = Some(fake_agent.to_string());
+        launcher.jvm_arg("-Xmx2G");
+
+        let cmd = launcher.command().unwrap();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(args[0], fake_agent);
+        assert!(args.contains(&"-Xmx2G".to_string()));
+    }
+
+    #[test]
+    fn test_auth_unchanged_after_injector_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launcher = make_test_launcher(dir.path());
+
+        let custom_auth = auth::Auth::new(
+            "mojang".to_string(),
+            "{}".to_string(),
+            "TestPlayer".to_string(),
+            "test-uuid-1234".to_string(),
+            "test-token-5678".to_string(),
+        );
+        launcher.auth(custom_auth);
+
+        launcher.authlib_injector_jvm_arg = Some(
+            "-javaagent:/opt/authlib-injector.jar=https://auth.example.com".to_string(),
+        );
+
+        assert_eq!(launcher.auth.username, "TestPlayer");
+        assert_eq!(launcher.auth.uuid, "test-uuid-1234");
+        assert_eq!(launcher.auth.access_token, "test-token-5678");
+    }
+
+    #[test]
+    fn test_double_enable_replaces_not_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launcher = make_test_launcher(dir.path());
+
+        launcher.authlib_injector_jvm_arg =
+            Some("-javaagent:/path/v1.jar=https://auth1.example.com".to_string());
+        launcher.authlib_injector_jvm_arg =
+            Some("-javaagent:/path/v2.jar=https://auth2.example.com".to_string());
+
+        let cmd = launcher.command().unwrap();
+        let agent_args: Vec<_> = cmd
+            .get_args()
+            .filter(|a| a.to_string_lossy().starts_with("-javaagent:"))
+            .collect();
+
+        assert_eq!(agent_args.len(), 1);
+        assert!(agent_args[0].to_string_lossy().contains("v2.jar"));
     }
 }

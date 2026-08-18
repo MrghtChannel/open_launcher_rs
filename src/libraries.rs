@@ -278,13 +278,10 @@ pub(crate) async fn extract_natives(
         fs::create_dir_all(path.parent().unwrap()).await?;
         try_download_file(url, path, hash, 3).await?;
 
-        // Extract natives jar
         let extracted = extract_all(&path, &natives_dir).await?;
 
-        // Remove natives jar
         fs::remove_file(path).await?;
 
-        // Add native to natives.json
         natives_json_content.insert(name.to_string(), serde_json::Value::Array(extracted));
 
         *progress = events::Progress {
@@ -333,7 +330,6 @@ pub(crate) fn get_libraries_classpath(
 }
 
 impl Launcher {
-    /// Install libraries for the current version
     pub async fn install_libraries(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
         if self.version.profile.is_null() {
             return Err("Please install a version before installing libraries".into());
@@ -347,8 +343,6 @@ impl Launcher {
             .join("versions")
             .join(format!("{}-natives", &self.version.id));
 
-        /* LIBRARIES */
-        // Get libraries
         let vanilla_libs = sort_libs(
             &self.version.profile["libraries"].as_array().unwrap(),
             &libraries_dir,
@@ -409,7 +403,6 @@ impl Launcher {
             }
         }
 
-        // Downloading libraries
         self.emit_progress("downloading_libraries", "", libs.len() as u64, 0);
 
         let mut error = None;
@@ -428,7 +421,6 @@ impl Launcher {
             return Err(e);
         }
 
-        /* FORGE POST PROCESSING */
         if (self.version.forge.enabled && !self.version.forge.legacy)
             || self.version.neoforge.enabled
         {
@@ -450,8 +442,6 @@ impl Launcher {
             }
         }
 
-        /* NATIVES */
-        // Get natives
         let vanilla_natives = sort_natives(
             &self.version.profile["libraries"].as_array().unwrap(),
             &natives_dir,
@@ -476,7 +466,6 @@ impl Launcher {
 
         self.emit_progress("checking_natives", "", natives.len() as u64, 0);
 
-        // Download natives
         let mut error = None;
         self.progress = extract_natives(
             &natives,

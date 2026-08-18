@@ -60,7 +60,6 @@ impl InternalVersion {
         let mut modded_profile_json = serde_json::Value::Null;
         let mut forge_install_profile_json = serde_json::Value::Null;
 
-        // Vanilla
         let profile_path = game_dir
             .join("versions")
             .join(&id)
@@ -70,7 +69,6 @@ impl InternalVersion {
                 serde_json::from_str(&fs::read_to_string(&profile_path).await.unwrap()).unwrap();
         }
 
-        // Forge / NeoForge
         if loader == "forge" {
             let modded_profile_path = game_dir
                 .join("versions")
@@ -213,7 +211,6 @@ impl InternalVersion {
 }
 
 impl Launcher {
-    /// Install the selected version
     pub async fn install_version(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
         fs::create_dir_all(self.game_dir.join("versions").join(&self.version.id)).await?;
 
@@ -224,7 +221,6 @@ impl Launcher {
     }
 
     async fn download_version(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // Download version json
         let version_json_path = self
             .game_dir
             .join("versions")
@@ -251,7 +247,6 @@ impl Launcher {
             self.version.profile = version_json;
         }
 
-        // Download version jar
         let version_jar_path = self
             .game_dir
             .join("versions")
@@ -273,9 +268,7 @@ impl Launcher {
     }
 
     async fn install_modded_versions(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // Forge / NeoForge
         if self.version.forge.enabled || self.version.neoforge.enabled {
-            // Download installer jar
             let forge_installer_path = if self.version.forge.enabled {
                 self.version
                     .forge
@@ -295,9 +288,9 @@ impl Launcher {
                 )
             } else {
                 format!(
-            "https://maven.neoforged.net/releases/net/neoforged/neoforge/{}/{}-installer.jar",
-            self.version.loader_version, self.version.neoforge.combined
-        )
+                    "https://maven.neoforged.net/releases/net/neoforged/neoforge/{}/{}-installer.jar",
+                    self.version.loader_version, self.version.neoforge.combined
+                )
             };
             let forge_installer = reqwest::get(&forge_installer_url).await?;
 
@@ -317,11 +310,7 @@ impl Launcher {
 
             fs::write(&forge_installer_path, forge_installer.bytes().await?).await?;
 
-            // Extract installer jar
-
-            // Legacy
             if self.version.forge.legacy {
-                // Extract install_profile.json
                 extract_file(
                     &forge_installer_path,
                     "install_profile.json",
@@ -337,7 +326,6 @@ impl Launcher {
 
                 self.version.modded_profile = install_profile_json["versionInfo"].clone();
 
-                // Extract universal jar
                 let universal_jar_path = self
                     .version
                     .forge
@@ -352,7 +340,6 @@ impl Launcher {
                 )
                 .await?;
             } else {
-                // Extract data/client.lzma
                 extract_file(
                     &forge_installer_path,
                     "data/client.lzma",
@@ -360,7 +347,6 @@ impl Launcher {
                 )
                 .await?;
 
-                // Extract profile
                 let profile_path = if self.version.forge.enabled {
                     self.version
                         .forge
@@ -376,7 +362,6 @@ impl Launcher {
                 let profile_json = fs::read_to_string(&profile_path).await?;
                 let profile_json: serde_json::Value = serde_json::from_str(&profile_json)?;
 
-                // Extract install_profile.json
                 let install_profile_path =
                     profile_path.parent().unwrap().join("install_profile.json");
                 extract_file(
@@ -393,11 +378,9 @@ impl Launcher {
                 self.version.forge.install_profile = install_profile_json;
             }
 
-            // Remove installer jar
             fs::remove_file(&forge_installer_path).await?;
         }
 
-        // Fabric / Quilt
         if self.version.fabric.enabled || self.version.quilt.enabled {
             let profile_path = if self.version.fabric.enabled {
                 self.version
