@@ -35,8 +35,7 @@ impl Auth {
     ) -> Result<Self, AuthError> {
         let uuid = uuid.into();
 
-        let parsed = Uuid::parse_str(&uuid)
-            .map_err(|_| AuthError::InvalidUuid(uuid.clone()))?;
+        let parsed = Uuid::parse_str(&uuid).map_err(|_| AuthError::InvalidUuid(uuid.clone()))?;
 
         Ok(Self {
             username: username.into(),

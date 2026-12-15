@@ -1,273 +1,309 @@
-use crate::{
-    events,
-    libraries::{get_lib_path, get_libraries_classpath},
-};
-use async_process::Command;
-use serde_json::{Map, Value};
-use sha1::Digest;
-use std::{
-    collections::HashMap,
-    error::Error,
-    fs,
-    io::{BufRead, Read},
-    path::PathBuf,
-};
-use tokio::sync::broadcast;
-
-fn normalize_variable(val: &str, fields: &HashMap<String, String>) -> String {
-    let mut val = val.to_string();
-    for (key, value) in fields.iter() {
-        val = val.replace(&format!("{{{}}}", key), value);
-    }
-    val
-}
-
-fn resolve_outputs(
-    proc: &Map<String, Value>,
-    fields: &HashMap<String, String>,
-) -> Map<String, Value> {
-    let mut outputs = match proc.clone().get("outputs") {
-        Some(outputs) => outputs.as_object().unwrap().clone(),
-        None => Map::new(),
-    };
-    for (_, value) in outputs.iter_mut() {
-        *value = serde_json::Value::String(normalize_variable(value.as_str().unwrap(), fields));
-    }
-
-    let args = proc["args"].as_array().unwrap();
-    for i in 0..args.len() {
-        let arg = args[i].as_str().unwrap();
-        if arg == "--output" || arg == "--out-jar" {
-            let path = normalize_variable(args[i + 1].as_str().unwrap(), fields);
-            outputs.insert(path, "".into());
-        }
-    }
-
-    outputs.clone()
-}
-
-fn check_outputs(
-    proc: &Map<String, Value>,
-    game_dir: &PathBuf,
-    fields: &HashMap<String, String>,
-) -> bool {
-    let sides = match proc.get("sides") {
-        Some(sides) => Some(sides.as_array().unwrap()),
-        None => None,
-    };
-
-    if sides.is_some()
-        && !sides
-            .unwrap()
-            .contains(&Value::String("client".to_string()))
-    {
-        return true;
-    }
-
-    let outputs = resolve_outputs(proc, &fields);
-
-    let mut valid = true;
-
-    for (path, sha) in outputs {
-        let mut path = path.to_string();
-        for (key, value) in fields.iter() {
-            path = path.replace(&format!("{{{}}}", key), &value);
-        }
-        let path = game_dir.join("libraries").join(path);
-        let mut sha = sha.as_str().unwrap().to_string();
-        for (key, value) in fields.iter() {
-            sha = sha.replace(&format!("{{{}}}", key), &value);
-        }
-
-        if !path.exists()
-            || (sha.len() == 40
-                && format!("{:x}", sha1::Sha1::digest(&fs::read(path).unwrap())) != sha)
-        {
-            valid = false;
-            break;
-        }
-    }
-
-    valid
-}
+use crate::error::LaunchError;
+use crate::events::{EventBus, LauncherEvent};
+use crate::libraries::maven_to_path;
+use crate::mojang::ForgeInstallProfile;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn post_process(
-    game_dir: &PathBuf,
-    java_executable: &PathBuf,
-    install_profile: &Value,
-    progress_sender: broadcast::Sender<events::Progress>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let data = install_profile["data"].as_object().unwrap();
-    let processors = install_profile["processors"].as_array().unwrap();
+    game_dir: &Path,
+    java_executable: &Path,
+    install_profile: &ForgeInstallProfile,
+    event_bus: &EventBus,
+    version_id: &str,
+    cancel: CancellationToken,
+) -> Result<(), LaunchError> {
+    let minecraft_version = install_profile.minecraft.as_deref().unwrap_or(version_id);
+
+    let libraries_dir = game_dir.join("libraries");
 
     let mut fields: HashMap<String, String> = HashMap::new();
-    fields.insert("SIDE".to_string(), "client".into());
+    fields.insert("SIDE".into(), "client".into());
     fields.insert(
-        "MINECRAFT_JAR".to_string(),
+        "MINECRAFT_JAR".into(),
         game_dir
             .join("versions")
-            .join(install_profile["minecraft"].as_str().unwrap())
-            .join(format!(
-                "{}.jar",
-                install_profile["minecraft"].as_str().unwrap()
-            ))
-            .to_str()
-            .unwrap()
-            .into(),
+            .join(minecraft_version)
+            .join(format!("{minecraft_version}.jar"))
+            .to_string_lossy()
+            .into_owned(),
     );
+    fields.insert("ROOT".into(), game_dir.to_string_lossy().into_owned());
+    fields.insert("MINECRAFT_VERSION".into(), minecraft_version.into());
     fields.insert(
-        "ROOT".to_string(),
-        game_dir.clone().to_str().unwrap().into(),
-    );
-    fields.insert(
-        "MINECRAFT_VERSION".to_string(),
-        install_profile["minecraft"].as_str().unwrap().into(),
-    );
-    fields.insert(
-        "LIBRARY_DIR".to_string(),
-        game_dir.join("libraries").to_str().unwrap().into(),
+        "LIBRARY_DIR".into(),
+        libraries_dir.to_string_lossy().into_owned(),
     );
 
-    for (key, value) in data {
-        let key = key.as_str();
-        let client = value["client"].as_str().unwrap();
+    for (key, entry) in &install_profile.data {
+        let client_val = match &entry.client {
+            Some(v) => v.as_str(),
+            None => continue,
+        };
 
-        if client.starts_with('[') && client.ends_with(']') {
-            let client = client.trim_start_matches('[').trim_end_matches(']');
-            let client = serde_json::Value::String(client.to_string());
-
-            fields.insert(
-                key.to_string(),
-                game_dir
-                    .join("libraries")
-                    .join(get_lib_path(client.as_str().unwrap()))
-                    .to_str()
-                    .unwrap()
-                    .into(),
-            );
-        } else if client.starts_with('\'') && client.ends_with('\'') {
-            fields.insert(key.to_string(), client.trim_matches('\'').into());
-        } else if client.starts_with("/data/") {
-            fields.insert(
-                key.to_string(),
-                game_dir
-                    .join(client.trim_start_matches('/'))
-                    .to_str()
-                    .unwrap()
-                    .into(),
-            );
+        let resolved = if client_val.starts_with('[') && client_val.ends_with(']') {
+            let coord = client_val.trim_start_matches('[').trim_end_matches(']');
+            libraries_dir
+                .join(maven_to_path(coord))
+                .to_string_lossy()
+                .into_owned()
+        } else if client_val.starts_with('\'') && client_val.ends_with('\'') {
+            client_val.trim_matches('\'').to_string()
+        } else if client_val.starts_with("/data/") {
+            game_dir
+                .join(client_val.trim_start_matches('/'))
+                .to_string_lossy()
+                .into_owned()
         } else {
-            fields.insert(key.to_string(), client.into());
-        }
+            client_val.to_string()
+        };
+
+        fields.insert(key.clone(), resolved);
     }
 
-    let mut skip = true;
-    for proc in processors {
-        let proc = proc.as_object().unwrap();
-        if !check_outputs(proc, game_dir, &fields) {
-            skip = false;
-            break;
-        }
-    }
+    let processors = &install_profile.processors;
 
-    if skip {
+    let all_done = processors.iter().all(|proc| {
+        if !proc.is_client_side() {
+            return true;
+        }
+        check_outputs(proc.outputs.as_ref(), game_dir, &fields)
+    });
+
+    if all_done {
         return Ok(());
     }
 
-    let _ = progress_sender.send(events::Progress {
-        task: "post_processing".to_string(),
-        file: String::new(),
-        total: processors.len() as u64,
+    let total = processors.len() as u64;
+    event_bus.emit(LauncherEvent::InstallationProgress {
+        version: version_id.to_string(),
+        phase: "post_processing".into(),
         current: 0,
+        total,
+        item: String::new(),
     });
 
-    let mut i = 0;
+    let mut completed: u64 = 0;
     for proc in processors {
-        let proc = proc.as_object().unwrap();
-        let args = proc["args"].as_array().unwrap();
-        let classpath = proc["classpath"].as_array().unwrap();
-        let jar = proc["jar"].as_str().unwrap();
-        let sides = match proc.get("sides") {
-            Some(sides) => Some(sides.as_array().unwrap()),
-            None => None,
-        };
+        if cancel.is_cancelled() {
+            return Err(LaunchError::Cancelled {
+                operation: "forge_post_process",
+            });
+        }
 
-        if sides.is_some()
-            && !sides
-                .unwrap()
-                .contains(&Value::String("client".to_string()))
-        {
+        if !proc.is_client_side() {
+            completed += 1;
             continue;
         }
 
-        let mut classpath = classpath.clone();
-        classpath.push(serde_json::Value::String(jar.to_string()));
-
-        let main_class = {
-            let jar_path = game_dir.join("libraries").join(get_lib_path(jar));
-            let mut jar = zip::ZipArchive::new(std::fs::File::open(jar_path)?)?;
-            let manifest = jar.by_name("META-INF/MANIFEST.MF")?;
-            let mut main_class = None;
-            for line in std::io::BufReader::new(manifest).by_ref().lines() {
-                let line = line?;
-                if line.starts_with("Main-Class: ") {
-                    main_class = Some(line.trim_start_matches("Main-Class: ").to_string());
-                    break;
-                }
-            }
-            main_class.unwrap()
-        };
-
-        let mut command = Command::new(java_executable);
-        command.arg("-cp");
-        command.arg(get_libraries_classpath(game_dir, &classpath).join(
-            match std::env::consts::OS {
-                "windows" => ";",
-                _ => ":",
-            },
-        ));
-        command.arg(main_class.clone());
-
-        for arg in args {
-            let arg = arg.as_str().unwrap();
-            let mut arg = arg.to_string();
-
-            for (key, value) in fields.iter() {
-                arg = arg.replace(&format!("{{{}}}", key), value);
-            }
-
-            if arg.starts_with("[") && arg.ends_with("]") {
-                let arg = arg.trim_start_matches('[').trim_end_matches(']');
-                let arg = serde_json::Value::String(arg.to_string());
-                let arg = game_dir
-                    .join("libraries")
-                    .join(get_lib_path(arg.as_str().unwrap()));
-                command.arg(arg);
-                continue;
-            }
-
-            command.arg(arg);
+        if check_outputs(proc.outputs.as_ref(), game_dir, &fields) {
+            completed += 1;
+            continue;
         }
 
-        command.current_dir(game_dir);
-        let mut process = command.spawn()?;
-        let status = process.status().await?;
+        let jar_path = libraries_dir.join(maven_to_path(&proc.jar));
+        let jar_path_clone = jar_path.clone();
+        let main_class =
+            tokio::task::spawn_blocking(move || read_main_class_from_jar(&jar_path_clone))
+                .await
+                .map_err(|e| LaunchError::Other(format!("spawn_blocking panicked: {e}")))??;
+
+        let mut cp_entries = proc.classpath.clone();
+        cp_entries.push(proc.jar.clone());
+        let classpath: Vec<String> = cp_entries
+            .iter()
+            .map(|coord| {
+                libraries_dir
+                    .join(maven_to_path(coord))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|p| Path::new(p).exists())
+            .collect();
+
+        let sep = crate::utils::classpath_separator();
+        let cp_str = classpath.join(sep);
+
+        let mut cmd_args: Vec<String> = vec!["-cp".into(), cp_str, main_class.clone()];
+        for arg_template in &proc.args {
+            let mut arg = substitute_vars(arg_template, &fields);
+
+            if arg.starts_with('[') && arg.ends_with(']') {
+                let coord = arg
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .to_string();
+                arg = libraries_dir
+                    .join(maven_to_path(&coord))
+                    .to_string_lossy()
+                    .into_owned();
+            }
+
+            cmd_args.push(arg);
+        }
+
+        let mut child = async_process::Command::new(java_executable)
+            .args(&cmd_args)
+            .current_dir(game_dir)
+            .stdout(async_process::Stdio::null())
+            .stderr(async_process::Stdio::null())
+            .spawn()
+            .map_err(|e| LaunchError::ProcessSpawn {
+                executable: java_executable.to_path_buf(),
+                source: e,
+            })?;
+
+        let status = child
+            .status()
+            .await
+            .map_err(|e| LaunchError::ProcessStop { pid: 0, source: e })?;
+
         if !status.success() {
-            return Err("Processor failed".into());
+            return Err(LaunchError::ProcessorFailed {
+                processor: proc.jar.clone(),
+                exit_code: status.code().unwrap_or(-1),
+            });
         }
 
-        if !check_outputs(proc, game_dir, &fields) {
-            return Err("Processor failed".into());
+        if !check_outputs(proc.outputs.as_ref(), game_dir, &fields) {
+            return Err(LaunchError::ProcessorOutputInvalid {
+                processor: proc.jar.clone(),
+            });
         }
 
-        i += 1;
-        let _ = progress_sender.send(events::Progress {
-            task: "post_processing".to_string(),
-            file: main_class,
-            total: processors.len() as u64,
-            current: i,
+        completed += 1;
+        event_bus.emit(LauncherEvent::InstallationProgress {
+            version: version_id.to_string(),
+            phase: "post_processing".into(),
+            current: completed,
+            total,
+            item: main_class,
         });
     }
 
     Ok(())
+}
+
+fn read_main_class_from_jar(jar_path: &Path) -> Result<String, LaunchError> {
+    use std::io::BufRead;
+
+    let file = std::fs::File::open(jar_path)
+        .map_err(|e| LaunchError::fs("open", jar_path.to_path_buf(), e))?;
+
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| LaunchError::Zip {
+        path: jar_path.to_path_buf(),
+        source: Box::new(e),
+    })?;
+
+    let manifest = archive
+        .by_name("META-INF/MANIFEST.MF")
+        .map_err(|e| LaunchError::Zip {
+            path: jar_path.to_path_buf(),
+            source: Box::new(e),
+        })?;
+
+    for line in std::io::BufReader::new(manifest).lines() {
+        let line = line.map_err(|e| LaunchError::fs("read_line", jar_path.to_path_buf(), e))?;
+        if let Some(cls) = line.strip_prefix("Main-Class: ") {
+            return Ok(cls.trim().to_string());
+        }
+    }
+
+    Err(LaunchError::MissingField {
+        field: "Main-Class",
+        source_description: format!("META-INF/MANIFEST.MF in {}", jar_path.display()),
+    })
+}
+
+fn check_outputs(
+    outputs: Option<&HashMap<String, String>>,
+    game_dir: &Path,
+    fields: &HashMap<String, String>,
+) -> bool {
+    let outputs = match outputs {
+        Some(o) => o,
+        None => return true,
+    };
+
+    for (path_template, sha_template) in outputs {
+        let path_str = substitute_vars(path_template, fields);
+
+        let path = if Path::new(&path_str).is_absolute() {
+            PathBuf::from(&path_str)
+        } else {
+            game_dir.join("libraries").join(&path_str)
+        };
+
+        if !path.exists() {
+            return false;
+        }
+
+        let expected_sha = substitute_vars(sha_template, fields);
+        if expected_sha.len() == 40 {
+            match std::fs::read(&path) {
+                Ok(data) => {
+                    use sha1::Digest;
+                    let actual = format!("{:x}", sha1::Sha1::digest(&data));
+                    if actual != expected_sha {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+    }
+
+    true
+}
+
+fn substitute_vars(template: &str, fields: &HashMap<String, String>) -> String {
+    let mut result = template.to_string();
+    for (key, value) in fields {
+        result = result.replace(&format!("{{{key}}}"), value);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substitute_vars_basic() {
+        let mut fields = HashMap::new();
+        fields.insert("FOO".into(), "bar".into());
+        fields.insert("BAZ".into(), "qux".into());
+        assert_eq!(substitute_vars("{FOO} and {BAZ}", &fields), "bar and qux");
+    }
+
+    #[test]
+    fn substitute_vars_no_match() {
+        let fields = HashMap::new();
+        assert_eq!(substitute_vars("{UNKNOWN}", &fields), "{UNKNOWN}");
+    }
+
+    #[test]
+    fn check_outputs_empty_map() {
+        let outputs: HashMap<String, String> = HashMap::new();
+        let fields = HashMap::new();
+
+        assert!(check_outputs(Some(&outputs), Path::new("/tmp"), &fields));
+    }
+
+    #[test]
+    fn check_outputs_none() {
+        assert!(check_outputs(None, Path::new("/tmp"), &HashMap::new()));
+    }
+
+    #[test]
+    fn check_outputs_missing_file() {
+        let mut outputs = HashMap::new();
+        outputs.insert("/nonexistent/path/to/file.jar".into(), "".into());
+        assert!(!check_outputs(
+            Some(&outputs),
+            Path::new("/tmp"),
+            &HashMap::new()
+        ));
+    }
 }

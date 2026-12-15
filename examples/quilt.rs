@@ -1,78 +1,30 @@
-use open_launcher::{auth, version, Launcher};
-use std::{env, path};
+use open_launcher::{Launcher, LauncherConfig, auth::OfflineAuth, version::Version};
+use std::{env, path::PathBuf};
+use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
-async fn main() {
-    let java_path = env::var("OPEN_LAUNCHER_JAVA_PATH").unwrap_or_else(|_| "java".to_string());
-    let mut launcher = Launcher::new(
-        path::Path::new(env::home_dir().unwrap().as_path())
-            .join(".open_launcher")
-            .to_str()
-            .unwrap(),
-        &java_path,
-        version::Version {
-            minecraft_version: "1.20.2".to_string(),
-            loader: Some("quilt".to_string()),
-            loader_version: Some("0.25.0".to_string()),
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let game_dir = env::var_os("OPEN_LAUNCHER_GAME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let java = env::var("OPEN_LAUNCHER_JAVA_PATH").unwrap_or_else(|_| "java".into());
+    let mut launcher = Launcher::new(LauncherConfig {
+        game_dir: game_dir.to_string_lossy().into_owned(),
+        java_executable: java,
+        version: Version {
+            minecraft_version: "1.20.2".into(),
+            loader: None,
+            loader_version: None,
         },
-    )
-    .await;
+    })
+    .await?;
 
-    launcher.auth(auth::OfflineAuth::new("Player"));
-    launcher.custom_resolution(1280, 720);
-    // launcher.fullscreen(true);
-    // launcher.quick_play("multiplayer", "hypixel.net");
-
-    let mut progress = launcher.on_progress();
-    tokio::spawn(async move {
-        loop {
-            match progress.recv().await {
-                Ok(progress) => {
-                    println!(
-                        "Progress: {} {}/{} ({}%)",
-                        progress.task,
-                        progress.current,
-                        progress.total,
-                        match progress.total {
-                            0 => 0,
-                            _ => (progress.current as f64 / progress.total as f64 * 100.0 * 100.0)
-                                .round() as u64,
-                        } as f32
-                            / 100.0
-                    );
-                }
-                Err(_) => {
-                    println!("Progress channel closed");
-                    break;
-                }
-            }
-        }
-    });
-
-    match launcher.install_version().await {
-        Ok(_) => println!("Version installed successfully."),
-        Err(e) => println!("An error occurred while installing the version: {}", e),
-    };
-
-    match launcher.install_assets().await {
-        Ok(_) => println!("Assets installed successfully."),
-        Err(e) => println!("An error occurred while installing the assets: {}", e),
-    };
-
-    match launcher.install_libraries().await {
-        Ok(_) => println!("Libraries installed successfully."),
-        Err(e) => println!("An error occurred while installing the libraries: {}", e),
-    };
-
-    let mut process = match launcher.launch() {
-        Ok(p) => p,
-        Err(e) => {
-            println!("An error occurred while launching the game: {}", e);
-            std::process::exit(1);
-        }
-    };
-
-    let _ = process.wait();
-
-    println!("Game closed.");
+    launcher.set_auth(OfflineAuth::new("Player"));
+    let cancel = CancellationToken::new();
+    launcher.install_version(cancel.clone()).await?;
+    launcher.install_assets(cancel.clone()).await?;
+    launcher.install_libraries(cancel).await?;
+    let mut game = launcher.launch().await?;
+    game.wait().await?;
+    Ok(())
 }

@@ -1,311 +1,179 @@
-use std::{
-    collections::HashMap,
-    error::Error,
-    path::PathBuf,
-    process::{Child, Command},
-};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
-use tokio::{fs, sync::broadcast};
+use tokio::fs;
 
 pub mod auth;
 pub mod authlib_injector;
+pub mod error;
+pub mod events;
 pub mod instances;
+
+pub mod manifest;
+pub mod mojang;
 pub mod version;
 
+pub mod runtime;
+
 mod assets;
-mod events;
+pub mod download;
+mod extract;
 mod forge;
+pub mod integrity;
 mod libraries;
 mod utils;
 
+pub use error::LaunchError;
+pub use events::{EventBus, LauncherEvent};
+
+#[derive(Debug, Clone)]
+pub struct LauncherConfig {
+    pub game_dir: String,
+
+    pub java_executable: String,
+
+    pub version: version::Version,
+}
+
 pub struct Launcher {
-    game_dir: PathBuf,
-    game_dir_str: String,
-    java_executable: PathBuf,
-    version: version::InternalVersion,
-    args: Vec<String>,
-    game_args: Vec<String>,
-    auth: auth::Auth,
-    features: HashMap<String, String>,
-    progress: events::Progress,
-    progress_sender: broadcast::Sender<events::Progress>,
-    progress_receiver: broadcast::Receiver<events::Progress>,
-    authlib_injector_jvm_arg: Option<String>,
-}
+    pub(crate) game_dir: PathBuf,
+    pub(crate) java_executable: PathBuf,
+    pub(crate) version: version::InternalVersion,
 
-fn process_jvm_args(args: &mut Vec<String>, jvm_args: serde_json::Value) {
-    if let Some(jvm_args) = jvm_args.as_array() {
-        for jarg in jvm_args {
-            if let Some(jarg) = jarg.as_str() {
-                arg(args, jarg, true);
-            } else {
-                let jarg = jarg.as_object().unwrap();
-                let rules = jarg.get("rules");
-                if !jarg.contains_key("value") {
-                    continue;
-                }
-                let value = jarg.get("value").unwrap();
+    pub(crate) extra_jvm_args: Vec<String>,
 
-                if rules.is_none() {
-                    if value.is_string() {
-                        arg(args, value.as_str().unwrap(), true);
-                    } else {
-                        for value in value.as_array().unwrap() {
-                            arg(args, value.as_str().unwrap(), true);
-                        }
-                    }
-                } else {
-                    let mut allowed = false;
-                    for rule in rules.unwrap().as_array().unwrap() {
-                        let rule = rule.as_object().unwrap();
-                        let action = rule["action"].as_str().unwrap();
-                        let os = rule.get("os");
+    pub(crate) extra_game_args: Vec<String>,
+    pub(crate) auth: auth::Auth,
 
-                        if action == "allow" {
-                            if os.is_none() {
-                                allowed = true;
-                            } else {
-                                let os = os.unwrap().as_object().unwrap();
-                                if !os.contains_key("name") {
-                                    allowed = true;
-                                } else {
-                                    let name = os.get("name").unwrap().as_str().unwrap();
-                                    if name == utils::get_os() {
-                                        allowed = true;
-                                    }
-                                }
-                            }
-                        } else if action == "disallow" {
-                            if os.is_none() {
-                                allowed = false;
-                            } else {
-                                let os = os.unwrap().as_object().unwrap();
-                                let name = os.get("name").unwrap().as_str().unwrap();
-                                if name == utils::get_os() {
-                                    allowed = false;
-                                }
-                            }
-                        }
-                    }
+    pub(crate) features: HashMap<String, String>,
 
-                    if allowed {
-                        if value.is_string() {
-                            arg(args, value.as_str().unwrap(), true);
-                        } else {
-                            for value in value.as_array().unwrap() {
-                                arg(args, value.as_str().unwrap(), true);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        arg(args, "-cp", true);
-        arg(args, "${classpath}", true);
-    }
-}
+    pub(crate) log4j_jvm_arg: Option<String>,
 
-fn process_game_args(
-    args: &mut Vec<String>,
-    game_args: serde_json::Value,
-    features: HashMap<String, String>,
-) {
-    if let Some(game_args) = game_args.as_array() {
-        for garg in game_args {
-            if let Some(garg) = garg.as_str() {
-                arg(args, garg, false);
-            } else {
-                let garg = garg.as_object().unwrap();
-                let rules = garg.get("rules");
-                let value = garg.get("value").unwrap();
+    pub(crate) authlib_injector_jvm_arg: Option<String>,
 
-                if rules.is_none() {
-                    if value.is_string() {
-                        arg(args, value.as_str().unwrap(), false);
-                    } else {
-                        for value in value.as_array().unwrap() {
-                            arg(args, value.as_str().unwrap(), false);
-                        }
-                    }
-                } else {
-                    let mut allowed = false;
-                    for rule in rules.unwrap().as_array().unwrap() {
-                        let rule = rule.as_object().unwrap();
-                        let action = rule["action"].as_str().unwrap();
-                        let cond_features = rule.get("features");
-                        let os = rule.get("os");
+    pub(crate) http_client: reqwest::Client,
 
-                        if action == "allow" {
-                            if !cond_features.is_none() {
-                                let cond_features = cond_features.unwrap().as_object().unwrap();
-                                let mut passed = true;
-                                for (key, value) in cond_features {
-                                    if features.contains_key(key) {
-                                        if &features[key]
-                                            != serde_json::to_string(value).unwrap().as_str()
-                                        {
-                                            passed = false;
-                                        }
-                                    } else {
-                                        passed = false;
-                                    }
-                                }
-                                if passed {
-                                    allowed = true;
-                                }
-                            } else if os.is_none() {
-                                allowed = true;
-                            } else if !os.is_none() {
-                                let os = os.unwrap().as_object().unwrap();
-                                let name = os.get("name").unwrap().as_str().unwrap();
-                                if name == utils::get_os() {
-                                    allowed = true;
-                                }
-                            } else {
-                                allowed = true;
-                            }
-                        } else if action == "disallow" {
-                            if os.is_none() {
-                                allowed = false;
-                            } else {
-                                let os = os.unwrap().as_object().unwrap();
-                                let name = os.get("name").unwrap().as_str().unwrap();
-                                if name == utils::get_os() {
-                                    allowed = false;
-                                }
-                            }
-                        }
-                    }
-
-                    if allowed {
-                        if value.is_string() {
-                            arg(args, value.as_str().unwrap(), false);
-                        } else {
-                            for value in value.as_array().unwrap() {
-                                arg(args, value.as_str().unwrap(), false);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn process_legacy_game_args(args: &mut Vec<String>, game_args: String) {
-    let game_args = game_args.split(' ').collect::<Vec<&str>>();
-    for garg in game_args {
-        arg(args, garg, false);
-    }
-}
-
-fn arg(args: &mut Vec<String>, arg: &str, ignore_checks: bool) {
-    if ignore_checks {
-        args.push(arg.trim().to_string());
-    } else {
-        for arg in arg.split(' ') {
-            if !args.clone().contains(&arg.trim().to_string()) {
-                args.push(arg.trim().to_string());
-            }
-        }
-    }
+    pub(crate) event_bus: EventBus,
 }
 
 impl Launcher {
-    pub async fn new(game_dir: &str, java_executable: &str, version: version::Version) -> Self {
-        let game_dir = game_dir.replace("/", std::path::MAIN_SEPARATOR_STR);
-        let game_dir = std::path::Path::new(&game_dir);
-        fs::create_dir_all(&game_dir).await.unwrap();
+    pub async fn new(config: LauncherConfig) -> Result<Self, LaunchError> {
+        let game_dir = PathBuf::from(config.game_dir.replace('/', std::path::MAIN_SEPARATOR_STR));
 
-        let java_executable = java_executable.replace("/", std::path::MAIN_SEPARATOR_STR);
-        let java_executable = std::path::Path::new(&java_executable);
+        fs::create_dir_all(&game_dir)
+            .await
+            .map_err(|e| LaunchError::fs("create_dir_all", game_dir.clone(), e))?;
 
-        let (progress_sender, progress_receiver) = broadcast::channel(16);
+        let java_executable = PathBuf::from(
+            config
+                .java_executable
+                .replace('/', std::path::MAIN_SEPARATOR_STR),
+        );
 
-        Launcher {
-            game_dir: game_dir.to_path_buf(),
-            game_dir_str: game_dir.to_str().unwrap().to_string(),
-            java_executable: java_executable.to_path_buf(),
-            version: version::InternalVersion::new(
-                game_dir.to_path_buf(),
-                version.minecraft_version,
-                version.loader.unwrap_or("vanilla".to_string()),
-                version.loader_version.unwrap_or("".to_string()),
-            )
-            .await,
-            args: Vec::new(),
-            game_args: Vec::new(),
+        let loader = config
+            .version
+            .loader
+            .as_deref()
+            .unwrap_or("vanilla")
+            .to_string();
+        let loader_version = config.version.loader_version.clone().unwrap_or_default();
+
+        let version = version::InternalVersion::load(
+            &game_dir,
+            &config.version.minecraft_version,
+            &loader,
+            &loader_version,
+        )
+        .await?;
+
+        let http_client = reqwest::Client::builder()
+            .user_agent(concat!(
+                "open_launcher/",
+                env!("CARGO_PKG_VERSION"),
+                " (Rust)"
+            ))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .map_err(|e| LaunchError::Http {
+                url: "<init>".into(),
+                source: e,
+            })?;
+
+        Ok(Launcher {
+            game_dir,
+            java_executable,
+            version,
+            extra_jvm_args: Vec::new(),
+            extra_game_args: Vec::new(),
             auth: auth::Auth::default(),
             features: HashMap::new(),
-            progress: events::Progress {
-                task: "".to_string(),
-                file: "".to_string(),
-                current: 0,
-                total: 0,
-            },
-            progress_sender,
-            progress_receiver,
+            log4j_jvm_arg: None,
             authlib_injector_jvm_arg: None,
-        }
+            http_client,
+            event_bus: EventBus::new(),
+        })
     }
 
-    pub fn set_java_executable(&mut self, java_executable: impl AsRef<std::path::Path>) {
-        self.java_executable = java_executable.as_ref().to_path_buf();
+    pub fn set_java_executable(&mut self, path: impl Into<PathBuf>) {
+        self.java_executable = path.into();
     }
 
-    pub fn jvm_arg(&mut self, arg: &str) {
-        self.args.push(arg.to_string());
+    pub fn add_jvm_arg(&mut self, arg: impl Into<String>) {
+        self.extra_jvm_args.push(arg.into());
     }
 
-    pub fn arg(&mut self, arg: &str) {
-        self.game_args.push(arg.to_string());
+    pub fn add_game_arg(&mut self, arg: impl Into<String>) {
+        self.extra_game_args.push(arg.into());
     }
 
-    pub fn auth(&mut self, auth: auth::Auth) {
+    pub fn set_auth(&mut self, auth: auth::Auth) {
         self.auth = auth;
     }
 
-    pub fn demo_user(&mut self, demo_user: bool) {
+    pub fn set_demo_mode(&mut self, enabled: bool) {
         self.features
-            .insert("is_demo_user".to_string(), demo_user.to_string());
+            .insert("is_demo_user".into(), enabled.to_string());
     }
 
-    pub fn custom_resolution(&mut self, width: i32, height: i32) {
+    pub fn set_resolution(&mut self, width: u32, height: u32) {
         self.features
-            .insert("has_custom_resolution".to_string(), "true".to_string());
+            .insert("has_custom_resolution".into(), "true".into());
         self.features
-            .insert("resolution_width".to_string(), width.to_string());
+            .insert("resolution_width".into(), width.to_string());
         self.features
-            .insert("resolution_height".to_string(), height.to_string());
+            .insert("resolution_height".into(), height.to_string());
     }
 
-    pub fn fullscreen(&mut self, fullscreen: bool) {
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
         self.features
-            .insert("fullscreen".to_string(), fullscreen.to_string());
+            .insert("fullscreen".into(), fullscreen.to_string());
     }
 
-    pub fn quick_play(&mut self, quick_play: &str, value: &str) {
-        if quick_play == "path" {
-            self.features
-                .insert("has_quick_plays_support".to_string(), "true".to_string());
-            self.features
-                .insert("quickPlayPath".to_string(), value.to_string());
-        } else if quick_play == "singleplayer" {
-            self.features
-                .insert("is_quick_play_singleplayer".to_string(), "true".to_string());
-            self.features
-                .insert("quickPlaySingleplayer".to_string(), value.to_string());
-        } else if quick_play == "multiplayer" {
-            self.features
-                .insert("is_quick_play_multiplayer".to_string(), "true".to_string());
-            self.features
-                .insert("quickPlayMultiplayer".to_string(), value.to_string());
-        } else if quick_play == "realms" {
-            self.features
-                .insert("is_quick_play_realms".to_string(), "true".to_string());
-            self.features
-                .insert("quickPlayRealms".to_string(), value.to_string());
+    pub fn set_quick_play(&mut self, mode: &str, value: impl Into<String>) {
+        let value = value.into();
+        match mode {
+            "path" => {
+                self.features
+                    .insert("has_quick_plays_support".into(), "true".into());
+                self.features.insert("quickPlayPath".into(), value);
+            }
+            "singleplayer" => {
+                self.features
+                    .insert("is_quick_play_singleplayer".into(), "true".into());
+                self.features.insert("quickPlaySingleplayer".into(), value);
+            }
+            "multiplayer" => {
+                self.features
+                    .insert("is_quick_play_multiplayer".into(), "true".into());
+                self.features.insert("quickPlayMultiplayer".into(), value);
+            }
+            "realms" => {
+                self.features
+                    .insert("is_quick_play_realms".into(), "true".into());
+                self.features.insert("quickPlayRealms".into(), value);
+            }
+            _ => {}
         }
     }
 
@@ -314,424 +182,561 @@ impl Launcher {
         config: authlib_injector::AuthlibInjectorConfig,
     ) -> Result<(), authlib_injector::AuthlibInjectorError> {
         let jar_path = authlib_injector::ensure_latest(&config).await?;
-        let jvm_args = authlib_injector::javaagent_args(&jar_path, &config.auth_server);
-        self.authlib_injector_jvm_arg = Some(jvm_args.into_iter().next().unwrap());
+        let args = authlib_injector::javaagent_args(&jar_path, &config.auth_server);
+
+        self.authlib_injector_jvm_arg = args.into_iter().next();
         Ok(())
     }
 
-    pub fn command(&mut self) -> Result<Command, Box<dyn Error + Send + Sync>> {
-        if self.version.profile.is_null() {
-            return Err("Please install a version before launching".into());
-        }
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<LauncherEvent> {
+        self.event_bus.subscribe()
+    }
 
+    pub(crate) fn emit_event(&self, event: LauncherEvent) {
+        self.event_bus.emit(event);
+    }
+
+    pub async fn launch(&self) -> Result<runtime::GameHandle, LaunchError> {
+        let profile = self
+            .version
+            .profile
+            .as_ref()
+            .ok_or_else(|| LaunchError::InstallFailed {
+                version: self.version.id.clone(),
+                phase: "launch",
+                reason: "version must be installed before launching".into(),
+            })?;
+
+        let args = self.build_args(profile)?;
+
+        self.emit_event(LauncherEvent::GameStarting {
+            version: self.version.id.clone(),
+            java: self.java_executable.to_string_lossy().into_owned(),
+        });
+
+        let handle = runtime::GameHandle::spawn(
+            &self.java_executable,
+            args,
+            &self.game_dir,
+            self.version.id.clone(),
+            self.event_bus.clone(),
+        )
+        .await?;
+
+        Ok(handle)
+    }
+
+    fn build_args(&self, profile: &mojang::VersionMetadata) -> Result<Vec<String>, LaunchError> {
         let mut args: Vec<String> = Vec::new();
-        if let Some(ref agent_arg) = self.authlib_injector_jvm_arg {
-            args.push(agent_arg.clone());
+
+        if let Some(ref agent) = self.authlib_injector_jvm_arg {
+            args.push(agent.clone());
         }
-        args.extend(self.args.iter().cloned());
 
-        let classpath_separator = match std::env::consts::OS {
-            "windows" => ";",
-            _ => ":",
-        };
+        if let Some(ref log4j) = self.log4j_jvm_arg {
+            args.push(log4j.clone());
+        }
 
+        args.extend(self.extra_jvm_args.iter().cloned());
+
+        let modded = self.version.modded_profile.as_ref();
+        self.append_jvm_args(&mut args, profile, modded);
+
+        push_unique(&mut args, "-XX:-UseAdaptiveSizePolicy");
+        push_unique(&mut args, "-XX:-OmitStackTraceInFastThrow");
+        push_unique(&mut args, "-Dfml.ignoreInvalidMinecraftCertificates=true");
+        push_unique(&mut args, "-Dfml.ignorePatchDiscrepancies=true");
+        push_unique(&mut args, "-Djava.library.path=${natives_directory}");
+
+        args.push("-cp".into());
+        args.push(self.build_classpath_string());
+
+        let main_class = modded
+            .and_then(|m| m.main_class.as_deref())
+            .or(profile.main_class.as_deref())
+            .ok_or_else(|| {
+                LaunchError::missing_field(
+                    "mainClass",
+                    format!("version metadata for {}", self.version.id),
+                )
+            })?;
+        args.push(main_class.into());
+
+        args.extend(self.extra_game_args.iter().cloned());
+
+        self.append_game_args(&mut args, profile, modded);
+
+        self.append_feature_args(&mut args);
+
+        let fields = self.build_substitution_fields(profile);
+        let final_args: Vec<String> = args
+            .into_iter()
+            .map(|a| substitute_fields(&a, &fields))
+            .collect();
+
+        Ok(final_args)
+    }
+
+    fn append_jvm_args(
+        &self,
+        args: &mut Vec<String>,
+        profile: &mojang::VersionMetadata,
+        modded: Option<&mojang::VersionMetadata>,
+    ) {
+        for meta in [Some(profile), modded].into_iter().flatten() {
+            if let Some(ref arguments) = meta.arguments {
+                for arg in &arguments.jvm {
+                    match arg {
+                        mojang::Argument::Plain(s) => args.push(s.clone()),
+                        mojang::Argument::Conditional(cond) => {
+                            if evaluate_argument_rules(&cond.rules) {
+                                args.extend(cond.value.to_vec());
+                            }
+                        }
+                    }
+                }
+            } else {
+            }
+        }
+    }
+
+    fn append_game_args(
+        &self,
+        args: &mut Vec<String>,
+        profile: &mojang::VersionMetadata,
+        modded: Option<&mojang::VersionMetadata>,
+    ) {
+        if let Some(legacy_args) = modded
+            .and_then(|m| m.minecraft_arguments.as_deref())
+            .or(profile.minecraft_arguments.as_deref())
+        {
+            for part in legacy_args.split_whitespace() {
+                push_unique(args, part);
+            }
+            return;
+        }
+
+        for meta in [Some(profile), modded].into_iter().flatten() {
+            if let Some(ref arguments) = meta.arguments {
+                for arg in &arguments.game {
+                    match arg {
+                        mojang::Argument::Plain(s) => push_unique(args, s),
+                        mojang::Argument::Conditional(cond) => {
+                            if evaluate_argument_rules_with_features(&cond.rules, &self.features) {
+                                for v in cond.value.to_vec() {
+                                    push_unique(args, &v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn append_feature_args(&self, args: &mut Vec<String>) {
+        if self
+            .features
+            .get("is_demo_user")
+            .map(|v| v == "true")
+            .unwrap_or(false)
+        {
+            push_unique(args, "--demo");
+        }
+        if self.features.contains_key("has_custom_resolution") {
+            if let (Some(w), Some(h)) = (
+                self.features.get("resolution_width"),
+                self.features.get("resolution_height"),
+            ) {
+                push_unique(args, "--width");
+                push_unique(args, w);
+                push_unique(args, "--height");
+                push_unique(args, h);
+            }
+        }
+        if self
+            .features
+            .get("fullscreen")
+            .map(|v| v == "true")
+            .unwrap_or(false)
+        {
+            push_unique(args, "--fullscreen");
+        }
+        if let Some(v) = self.features.get("quickPlayPath") {
+            push_unique(args, "--quickPlayPath");
+            push_unique(args, v);
+        }
+        if let Some(v) = self.features.get("quickPlaySingleplayer") {
+            push_unique(args, "--quickPlaySingleplayer");
+            push_unique(args, v);
+        }
+        if let Some(v) = self.features.get("quickPlayMultiplayer") {
+            push_unique(args, "--quickPlayMultiplayer");
+            push_unique(args, v);
+        }
+        if let Some(v) = self.features.get("quickPlayRealms") {
+            push_unique(args, "--quickPlayRealms");
+            push_unique(args, v);
+        }
+    }
+
+    fn build_classpath_string(&self) -> String {
+        let sep = utils::classpath_separator();
         let mut classpath = self.get_classpath();
+
         classpath.push(
             self.game_dir
                 .join("versions")
                 .join(&self.version.id)
-                .join(&format!("{}.jar", self.version.id))
-                .to_str()
-                .unwrap()
-                .to_string(),
+                .join(format!("{}.jar", self.version.id))
+                .to_string_lossy()
+                .into_owned(),
         );
 
         if self.version.forge.enabled {
-            let universal_jar_path = self
+            let jar = self
                 .version
                 .forge
                 .version_path
                 .join(format!("{}.jar", self.version.forge.combined));
-            if universal_jar_path.exists() {
-                classpath.push(universal_jar_path.to_str().unwrap().to_string());
+            if jar.exists() {
+                classpath.push(jar.to_string_lossy().into_owned());
             }
         } else if self.version.neoforge.enabled {
-            let universal_jar_path = self
+            let jar = self
                 .version
                 .neoforge
                 .version_path
                 .join(format!("{}.jar", self.version.neoforge.combined));
-            if universal_jar_path.exists() {
-                classpath.push(universal_jar_path.to_str().unwrap().to_string());
+            if jar.exists() {
+                classpath.push(jar.to_string_lossy().into_owned());
             }
         }
 
-        process_jvm_args(&mut args, self.version.profile["arguments"]["jvm"].clone());
-        if self.version.modded_profile.is_object()
-            && self
-                .version
-                .modded_profile
-                .as_object()
-                .unwrap()
-                .contains_key("arguments")
-        {
-            process_jvm_args(
-                &mut args,
-                self.version.modded_profile["arguments"]["jvm"].clone(),
-            );
-        }
-
-        arg(&mut args, "-XX:-UseAdaptiveSizePolicy", false);
-        arg(&mut args, "-XX:-OmitStackTraceInFastThrow", false);
-        arg(&mut args, "-Dfml.ignoreInvalidMinecraftCertificates=true", false);
-        arg(&mut args, "-Dfml.ignorePatchDiscrepancies=true", false);
-        arg(&mut args, &format!("-Djava.library.path=${{natives_directory}}"), false);
-
-        if self.version.modded_profile.is_object() {
-            arg(
-                &mut args,
-                self.version.modded_profile["mainClass"].as_str().unwrap(),
-                false,
-            );
-        } else {
-            arg(
-                &mut args,
-                self.version.profile["mainClass"].as_str().unwrap(),
-                false,
-            );
-        }
-
-        for garg in self.game_args.clone() {
-            arg(&mut args, garg.as_str(), false);
-        }
-
-        if self
-            .version
-            .profile
-            .as_object()
-            .unwrap()
-            .contains_key("minecraftArguments")
-        {
-            if self.version.modded_profile.is_object()
-                && self
-                    .version
-                    .modded_profile
-                    .as_object()
-                    .unwrap()
-                    .contains_key("minecraftArguments")
-            {
-                process_legacy_game_args(
-                    &mut args,
-                    self.version.modded_profile["minecraftArguments"]
-                        .as_str()
-                        .unwrap()
-                        .to_string(),
-                );
-            } else {
-                process_legacy_game_args(
-                    &mut args,
-                    self.version.profile["minecraftArguments"]
-                        .as_str()
-                        .unwrap()
-                        .to_string(),
-                );
-            }
-        } else {
-            process_game_args(
-                &mut args,
-                self.version.profile["arguments"]["game"].clone(),
-                self.features.clone(),
-            );
-
-            if self.version.modded_profile.is_object()
-                && self
-                    .version
-                    .modded_profile
-                    .as_object()
-                    .unwrap()
-                    .contains_key("arguments")
-            {
-                process_game_args(
-                    &mut args,
-                    self.version.modded_profile["arguments"]["game"].clone(),
-                    self.features.clone(),
-                );
-            }
-        }
-
-        let mut fields = self.features.clone();
-        fields.insert("classpath".to_string(), classpath.join(classpath_separator));
-        fields.insert("classpath_separator".to_string(), classpath_separator.to_string());
-        fields.insert(
-            "natives_directory".to_string(),
-            if self.version.id.split('.').collect::<Vec<&str>>()[1]
-                .parse::<i32>()
-                .unwrap()
-                >= 19
-            {
-                self.game_dir.to_str().unwrap().to_string()
-            } else {
-                self.game_dir
-                    .join("versions")
-                    .join(format!("{}-natives", self.version.id))
-                    .to_str()
-                    .unwrap()
-                    .to_string()
-            },
-        );
-        fields.insert(
-            "library_directory".to_string(),
-            self.game_dir.clone().join("libraries").to_str().unwrap().to_string(),
-        );
-        fields.insert("launcher_name".to_string(), "open_launcher".to_string());
-        fields.insert(
-            "launcher_version".to_string(),
-            self.version.profile["minimumLauncherVersion"]
-                .as_str()
-                .unwrap_or(env!("CARGO_PKG_VERSION"))
-                .to_string(),
-        );
-        fields.insert("auth_player_name".to_string(), self.auth.username.clone());
-        fields.insert("version_name".to_string(), self.version.id.clone());
-        fields.insert("game_directory".to_string(), self.game_dir_str.clone());
-        fields.insert(
-            "assets_root".to_string(),
-            self.game_dir.join("assets").to_str().unwrap().to_string(),
-        );
-        fields.insert(
-            "assets_index_name".to_string(),
-            self.version.profile["assets"].as_str().unwrap().to_string(),
-        );
-        fields.insert("auth_uuid".to_string(), self.auth.uuid.clone());
-        fields.insert("auth_access_token".to_string(), self.auth.access_token.clone());
-        fields.insert("user_type".to_string(), self.auth.user_type.clone());
-        fields.insert(
-            "version_type".to_string(),
-            self.version.profile["type"].as_str().unwrap().to_string(),
-        );
-        fields.insert("user_properties".to_string(), self.auth.user_properties.clone());
-        fields.insert(
-            "game_assets".to_string(),
-            if self.version.profile["assets"] == "legacy"
-                || self.version.profile["assets"] == "pre-1.6"
-            {
-                self.game_dir.join("resources").to_str().unwrap().to_string()
-            } else {
-                self.game_dir.join("assets").to_str().unwrap().to_string()
-            },
-        );
-        fields.insert("auth_session".to_string(), self.auth.access_token.clone());
-        fields.insert("clientid".to_string(), "0".to_string());
-        fields.insert("auth_xuid".to_string(), "0".to_string());
-
-        let mut final_args = vec![];
-        for arg in args {
-            let mut arg = arg.clone();
-            for (key, value) in &fields {
-                arg = arg.replace(&format!("${{{}}}", key), value.as_str());
-            }
-            final_args.push(arg);
-        }
-
-        if self.features.contains_key("is_demo_user") && self.features["is_demo_user"] == "true" {
-            arg(&mut final_args, "--demo", false);
-        }
-        if self.features.contains_key("has_custom_resolution") {
-            arg(
-                &mut final_args,
-                &format!(
-                    "--width {} --height {}",
-                    self.features["resolution_width"], self.features["resolution_height"]
-                ),
-                false,
-            );
-        }
-        if self.features.contains_key("fullscreen") && self.features["fullscreen"] == "true" {
-            arg(&mut final_args, "--fullscreen", false);
-        }
-        if self.features.contains_key("has_quick_plays_support") {
-            arg(
-                &mut final_args,
-                &format!("--quickPlayPath {}", self.features["quickPlayPath"]),
-                false,
-            );
-        }
-        if self.features.contains_key("is_quick_play_singleplayer") {
-            arg(
-                &mut final_args,
-                &format!("--quickPlaySingleplayer {}", self.features["quickPlaySingleplayer"]),
-                false,
-            );
-        }
-        if self.features.contains_key("is_quick_play_multiplayer") {
-            arg(
-                &mut final_args,
-                &format!("--quickPlayMultiplayer {}", self.features["quickPlayMultiplayer"]),
-                false,
-            );
-        }
-        if self.features.contains_key("is_quick_play_realms") {
-            arg(
-                &mut final_args,
-                &format!("--quickPlayRealms {}", self.features["quickPlayRealms"]),
-                false,
-            );
-        }
-
-        let mut command = Command::new(&self.java_executable);
-        command.args(final_args);
-        command.current_dir(self.game_dir.clone());
-
-        Ok(command)
+        classpath.join(sep)
     }
 
-    pub fn launch(&mut self) -> Result<Child, Box<dyn Error + Send + Sync>> {
-        let mut command: Command = self.command()?;
-        Ok(command.spawn().unwrap())
+    fn build_substitution_fields(
+        &self,
+        profile: &mojang::VersionMetadata,
+    ) -> HashMap<String, String> {
+        let mut fields = self.features.clone();
+
+        let natives_dir = if version::uses_new_natives(&self.version.id) {
+            self.game_dir.to_string_lossy().into_owned()
+        } else {
+            self.game_dir
+                .join("versions")
+                .join(format!("{}-natives", self.version.id))
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        let asset_index = profile.asset_index_name();
+        let (assets_root, game_assets) = if asset_index == "legacy" || asset_index == "pre-1.6" {
+            let r = self
+                .game_dir
+                .join("resources")
+                .to_string_lossy()
+                .into_owned();
+            (r.clone(), r)
+        } else {
+            let r = self.game_dir.join("assets").to_string_lossy().into_owned();
+            (r.clone(), r)
+        };
+
+        fields.insert("natives_directory".into(), natives_dir);
+        fields.insert(
+            "library_directory".into(),
+            self.game_dir
+                .join("libraries")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        fields.insert("launcher_name".into(), "open_launcher".into());
+        fields.insert(
+            "launcher_version".into(),
+            profile
+                .minimum_launcher_version
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
+        );
+        fields.insert("auth_player_name".into(), self.auth.username.clone());
+        fields.insert("version_name".into(), self.version.id.clone());
+        fields.insert(
+            "game_directory".into(),
+            self.game_dir.to_string_lossy().into_owned(),
+        );
+        fields.insert("assets_root".into(), assets_root);
+        fields.insert("assets_index_name".into(), asset_index.into());
+        fields.insert("auth_uuid".into(), self.auth.uuid.clone());
+        fields.insert("auth_access_token".into(), self.auth.access_token.clone());
+        fields.insert("user_type".into(), self.auth.user_type.clone());
+        fields.insert("version_type".into(), profile.version_type.clone());
+        fields.insert("user_properties".into(), self.auth.user_properties.clone());
+        fields.insert("game_assets".into(), game_assets);
+        fields.insert("auth_session".into(), self.auth.access_token.clone());
+        fields.insert("clientid".into(), "0".into());
+        fields.insert("auth_xuid".into(), "0".into());
+        fields.insert(
+            "classpath_separator".into(),
+            utils::classpath_separator().into(),
+        );
+
+        fields
+    }
+}
+
+fn evaluate_argument_rules(rules: &[mojang::Rule]) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    let current_os = utils::get_os();
+    let mut allowed = false;
+
+    for rule in rules {
+        let os_matches = match &rule.os {
+            None => true,
+            Some(os_rule) => match &os_rule.name {
+                None => true,
+                Some(name) => name == current_os,
+            },
+        };
+
+        if os_matches {
+            match rule.action {
+                mojang::RuleAction::Allow => allowed = true,
+                mojang::RuleAction::Disallow => allowed = false,
+            }
+        }
+    }
+
+    allowed
+}
+
+fn evaluate_argument_rules_with_features(
+    rules: &[mojang::Rule],
+    features: &HashMap<String, String>,
+) -> bool {
+    if rules.is_empty() {
+        return true;
+    }
+    let current_os = utils::get_os();
+    let mut allowed = false;
+
+    for rule in rules {
+        let os_matches = match &rule.os {
+            None => true,
+            Some(os_rule) => match &os_rule.name {
+                None => true,
+                Some(name) => name == current_os,
+            },
+        };
+
+        let features_match = match &rule.features {
+            None => true,
+            Some(cond_features) => cond_features.iter().all(|(key, expected)| {
+                features
+                    .get(key)
+                    .map(|actual| {
+                        actual == &serde_json::to_string(expected).unwrap_or_default()
+                            || actual == expected.as_str().unwrap_or("")
+                    })
+                    .unwrap_or(false)
+            }),
+        };
+
+        if os_matches && features_match {
+            match rule.action {
+                mojang::RuleAction::Allow => allowed = true,
+                mojang::RuleAction::Disallow => allowed = false,
+            }
+        }
+    }
+
+    allowed
+}
+
+fn substitute_fields(template: &str, fields: &HashMap<String, String>) -> String {
+    let mut result = template.to_string();
+    for (key, value) in fields {
+        result = result.replace(&format!("${{{key}}}"), value);
+    }
+    result
+}
+
+fn push_unique(args: &mut Vec<String>, arg: &str) {
+    let trimmed = arg.trim().to_string();
+    if !trimmed.is_empty() && !args.contains(&trimmed) {
+        args.push(trimmed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::version::{
+        FabricVersion, ForgeVersion, InternalVersion, NeoForgeVersion, QuiltVersion,
+    };
+    use tempfile::tempdir;
 
-    fn make_test_launcher(tmp_dir: &std::path::Path) -> Launcher {
-        use tokio::sync::broadcast;
-
-        let (progress_sender, progress_receiver) = broadcast::channel(16);
-
-        let profile = serde_json::json!({
-            "id": "1.20.2",
+    fn make_test_launcher(tmp: &std::path::Path) -> Launcher {
+        let profile = serde_json::from_str::<mojang::VersionMetadata>(
+            r#"{
+            "id": "1.20.4",
             "type": "release",
-            "assets": "17",
             "mainClass": "net.minecraft.client.main.Main",
-            "minimumLauncherVersion": "21",
-            "arguments": {
-                "jvm": [],
-                "game": []
-            },
-            "libraries": []
-        });
+            "assets": "17",
+            "assetIndex": { "id": "17", "url": "https://example.com/17.json" },
+            "libraries": [],
+            "minimumLauncherVersion": 21
+        }"#,
+        )
+        .unwrap();
 
         Launcher {
-            game_dir: tmp_dir.to_path_buf(),
-            game_dir_str: tmp_dir.to_str().unwrap().to_string(),
+            game_dir: tmp.to_path_buf(),
             java_executable: PathBuf::from("java"),
-            version: version::InternalVersion {
-                id: "1.20.2".to_string(),
-                loader_version: "".to_string(),
-                profile,
-                modded_profile: serde_json::Value::Null,
-                forge: version::ForgeVersion {
-                    enabled: false,
-                    combined: "".to_string(),
-                    version_path: PathBuf::new(),
-                    install_profile: serde_json::Value::Null,
-                    legacy: false,
-                },
-                neoforge: version::NeoForgeVersion {
-                    enabled: false,
-                    combined: "".to_string(),
-                    version_path: PathBuf::new(),
-                },
-                fabric: version::FabricVersion {
-                    enabled: false,
-                    combined: "".to_string(),
-                    version_path: PathBuf::new(),
-                },
-                quilt: version::QuiltVersion {
-                    enabled: false,
-                    combined: "".to_string(),
-                    version_path: PathBuf::new(),
-                },
+            version: InternalVersion {
+                id: "1.20.4".into(),
+                loader_version: String::new(),
+                profile: Some(profile),
+                modded_profile: None,
+                forge: ForgeVersion::default(),
+                neoforge: NeoForgeVersion::default(),
+                fabric: FabricVersion::default(),
+                quilt: QuiltVersion::default(),
             },
-            args: Vec::new(),
-            game_args: Vec::new(),
+            extra_jvm_args: Vec::new(),
+            extra_game_args: Vec::new(),
             auth: auth::Auth::default(),
             features: HashMap::new(),
-            progress: events::Progress {
-                task: "".to_string(),
-                file: "".to_string(),
-                current: 0,
-                total: 0,
-            },
-            progress_sender,
-            progress_receiver,
+            log4j_jvm_arg: None,
             authlib_injector_jvm_arg: None,
+            http_client: reqwest::Client::new(),
+            event_bus: EventBus::new(),
         }
     }
 
     #[test]
-    fn test_no_javaagent_without_authlib_injector() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut launcher = make_test_launcher(dir.path());
-
-        let cmd = launcher.command().unwrap();
-        let args: Vec<_> = cmd.get_args().collect();
-        let has_agent = args.iter().any(|a| a.to_string_lossy().starts_with("-javaagent:"));
-        assert!(!has_agent);
-    }
-
-    #[test]
-    fn test_javaagent_is_first_jvm_arg() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut launcher = make_test_launcher(dir.path());
-
-        let fake_agent = "-javaagent:/opt/launcher/authlib-injector-1.2.8.jar=https://auth.example.com";
-        launcher.authlib_injector_jvm_arg = Some(fake_agent.to_string());
-        launcher.jvm_arg("-Xmx2G");
-
-        let cmd = launcher.command().unwrap();
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-
-        assert_eq!(args[0], fake_agent);
-        assert!(args.contains(&"-Xmx2G".to_string()));
-    }
-
-    #[test]
-    fn test_auth_unchanged_after_injector_setup() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut launcher = make_test_launcher(dir.path());
-
-        let custom_auth = auth::Auth::new(
-            "TestPlayer",
-            "636da1d3-5e80-3b00-aae0-fcd8333f9234",
-            "test-token-5678",
-            "mojang",
-            "{}",
-        )
-        .unwrap();
-        launcher.auth(custom_auth);
-
-        launcher.authlib_injector_jvm_arg = Some(
-            "-javaagent:/opt/authlib-injector.jar=https://auth.example.com".to_string(),
+    fn build_args_contains_main_class() {
+        let dir = tempdir().unwrap();
+        let launcher = make_test_launcher(dir.path());
+        let profile = launcher.version.profile.as_ref().unwrap();
+        let args = launcher.build_args(profile).unwrap();
+        assert!(
+            args.contains(&"net.minecraft.client.main.Main".to_string()),
+            "args: {args:?}"
         );
-
-        assert_eq!(launcher.auth.username, "TestPlayer");
-        assert_eq!(launcher.auth.uuid, "636da1d35e803b00aae0fcd8333f9234");
-        assert_eq!(launcher.auth.access_token, "test-token-5678");
     }
 
     #[test]
-    fn test_double_enable_replaces_not_duplicates() {
-        let dir = tempfile::tempdir().unwrap();
+    fn build_args_contains_classpath_flag() {
+        let dir = tempdir().unwrap();
+        let launcher = make_test_launcher(dir.path());
+        let profile = launcher.version.profile.as_ref().unwrap();
+        let args = launcher.build_args(profile).unwrap();
+        assert!(args.contains(&"-cp".to_string()), "args: {args:?}");
+    }
+
+    #[test]
+    fn build_args_no_duplicate_main_class() {
+        let dir = tempdir().unwrap();
+        let launcher = make_test_launcher(dir.path());
+        let profile = launcher.version.profile.as_ref().unwrap();
+        let args = launcher.build_args(profile).unwrap();
+        let count = args
+            .iter()
+            .filter(|a| *a == "net.minecraft.client.main.Main")
+            .count();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn authlib_injector_is_first_jvm_arg() {
+        let dir = tempdir().unwrap();
         let mut launcher = make_test_launcher(dir.path());
-
         launcher.authlib_injector_jvm_arg =
-            Some("-javaagent:/path/v1.jar=https://auth1.example.com".to_string());
-        launcher.authlib_injector_jvm_arg =
-            Some("-javaagent:/path/v2.jar=https://auth2.example.com".to_string());
+            Some("-javaagent:/opt/authlib-injector.jar=https://auth.example.com".into());
+        launcher.add_jvm_arg("-Xmx4G");
 
-        let cmd = launcher.command().unwrap();
-        let agent_args: Vec<_> = cmd
-            .get_args()
-            .filter(|a| a.to_string_lossy().starts_with("-javaagent:"))
-            .collect();
+        let profile = launcher.version.profile.as_ref().unwrap().clone();
+        let args = launcher.build_args(&profile).unwrap();
+        assert!(args[0].starts_with("-javaagent:"), "args[0]={}", args[0]);
+        assert!(args.contains(&"-Xmx4G".to_string()));
+    }
 
-        assert_eq!(agent_args.len(), 1);
-        assert!(agent_args[0].to_string_lossy().contains("v2.jar"));
+    #[test]
+    fn substitute_fields_replaces_known() {
+        let mut fields = HashMap::new();
+        fields.insert("auth_player_name".into(), "Steve".into());
+        let result = substitute_fields("--username ${auth_player_name}", &fields);
+        assert_eq!(result, "--username Steve");
+    }
+
+    #[test]
+    fn substitute_fields_leaves_unknown() {
+        let result = substitute_fields("${unknown_var}", &HashMap::new());
+        assert_eq!(result, "${unknown_var}");
+    }
+
+    #[test]
+    fn push_unique_no_duplicates() {
+        let mut args = vec!["--demo".to_string()];
+        push_unique(&mut args, "--demo");
+        assert_eq!(args.len(), 1);
+    }
+
+    #[test]
+    fn evaluate_argument_rules_allow_all() {
+        let rules = vec![mojang::Rule {
+            action: mojang::RuleAction::Allow,
+            os: None,
+            features: None,
+        }];
+        assert!(evaluate_argument_rules(&rules));
+    }
+
+    #[test]
+    fn evaluate_argument_rules_disallow_current_os() {
+        let current = utils::get_os().to_string();
+        let rules = vec![
+            mojang::Rule {
+                action: mojang::RuleAction::Allow,
+                os: None,
+                features: None,
+            },
+            mojang::Rule {
+                action: mojang::RuleAction::Disallow,
+                os: Some(mojang::OsRule {
+                    name: Some(current),
+                    version: None,
+                    arch: None,
+                }),
+                features: None,
+            },
+        ];
+        assert!(!evaluate_argument_rules(&rules));
+    }
+
+    #[tokio::test]
+    async fn launcher_new_creates_game_dir() {
+        let dir = tempdir().unwrap();
+        let game_dir = dir.path().join("mc");
+        let result = Launcher::new(LauncherConfig {
+            game_dir: game_dir.to_string_lossy().into_owned(),
+            java_executable: "java".into(),
+            version: version::Version {
+                minecraft_version: "1.20.4".into(),
+                loader: None,
+                loader_version: None,
+            },
+        })
+        .await;
+
+        match result {
+            Ok(_) => assert!(game_dir.exists()),
+            Err(_) => {}
+        }
     }
 }

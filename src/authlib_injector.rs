@@ -12,10 +12,7 @@ pub enum AuthlibInjectorError {
     Http(reqwest::Error),
     Io(std::io::Error),
     InvalidResponse(String),
-    ChecksumMismatch {
-        expected: String,
-        actual: String,
-    },
+    ChecksumMismatch { expected: String, actual: String },
 }
 
 impl fmt::Display for AuthlibInjectorError {
@@ -285,7 +282,10 @@ mod tests {
         let artifact: AuthlibArtifact = serde_json::from_str(json).unwrap();
         assert_eq!(artifact.build_number, 56);
         assert_eq!(artifact.version, "1.2.8");
-        assert_eq!(artifact.release_time.as_deref(), Some("2026-07-11T17:14:13Z"));
+        assert_eq!(
+            artifact.release_time.as_deref(),
+            Some("2026-07-11T17:14:13Z")
+        );
         assert!(artifact.download_url.contains("authlib-injector-1.2.8.jar"));
         assert_eq!(
             artifact.checksums.sha256,
@@ -348,7 +348,8 @@ mod tests {
 
     #[test]
     fn test_javaagent_args_unix_path() {
-        let path = PathBuf::from("/home/user/.launcher/authlib-injector/authlib-injector-1.2.8.jar");
+        let path =
+            PathBuf::from("/home/user/.launcher/authlib-injector/authlib-injector-1.2.8.jar");
         let args = javaagent_args(&path, "https://authserver.example.com");
         assert_eq!(args.len(), 1);
         assert_eq!(
@@ -390,7 +391,11 @@ mod tests {
     #[test]
     fn test_bmclapi_source_url() {
         let source = AuthlibInjectorSource::Bmclapi;
-        assert!(source.base_url().contains("bmclapi2.bangbang93.com/mirrors/authlib-injector/"));
+        assert!(
+            source
+                .base_url()
+                .contains("bmclapi2.bangbang93.com/mirrors/authlib-injector/")
+        );
     }
 
     #[test]
@@ -401,7 +406,10 @@ mod tests {
 
     #[test]
     fn test_default_source_is_official() {
-        matches!(AuthlibInjectorSource::default(), AuthlibInjectorSource::Official);
+        matches!(
+            AuthlibInjectorSource::default(),
+            AuthlibInjectorSource::Official
+        );
     }
 
     #[test]
@@ -433,7 +441,10 @@ mod tests {
     fn test_temp_jar_path() {
         let dir = PathBuf::from("/tmp/cache");
         let path = temp_jar_path(&dir);
-        assert_eq!(path, PathBuf::from("/tmp/cache/authlib-injector.jar.download"));
+        assert_eq!(
+            path,
+            PathBuf::from("/tmp/cache/authlib-injector.jar.download")
+        );
     }
 
     #[tokio::test]
@@ -467,7 +478,9 @@ mod tests {
             version: "1.2.8".to_string(),
             release_time: None,
             download_url: "https://example.com/fake.jar".to_string(),
-            checksums: AuthlibChecksums { sha256: "aabbcc".to_string() },
+            checksums: AuthlibChecksums {
+                sha256: "aabbcc".to_string(),
+            },
         };
         let result = check_cache(dir.path(), &artifact).await;
         assert!(result.is_none());
@@ -483,13 +496,18 @@ mod tests {
             version: "1.2.8".to_string(),
             release_time: None,
             download_url: "https://example.com/fake.jar".to_string(),
-            checksums: AuthlibChecksums { sha256: "correct_hash_here".to_string() },
+            checksums: AuthlibChecksums {
+                sha256: "correct_hash_here".to_string(),
+            },
         };
 
         let jar_path = cached_jar_path(&cache_dir, &artifact.version);
         fs::write(&jar_path, b"corrupted data").await.unwrap();
 
         let result = check_cache(&cache_dir, &artifact).await;
-        assert!(result.is_none(), "corrupted cached JAR must not be a cache hit");
+        assert!(
+            result.is_none(),
+            "corrupted cached JAR must not be a cache hit"
+        );
     }
 }
