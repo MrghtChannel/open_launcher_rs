@@ -3,15 +3,22 @@
    You can adapt this file completely to your liking, but it should at least
    contain the root `toctree` directive.
 
-open_launcher_rs documentation
-==============================
+Open Launcher RS
+================
 
-Add your content using ``reStructuredText`` syntax. See the
-`reStructuredText <https://www.sphinx-doc.org/en/master/usage/restructuredtext/index.html>`_
-documentation for details.
+Open Launcher RS is a Rust library for installing Minecraft files and starting a game process. It leaves user interfaces, account services, Java installation, and application-specific distribution systems to the calling application.
 
 
 .. toctree::
    :maxdepth: 2
-   :caption: Contents:
+   :caption: User guide
+
+   ../getting-started.md
+   ../manifest.md
+   ../runtime.md
+
+API reference
+-------------
+
+See the `Rust API documentation on docs.rs <https://docs.rs/open_launcher/latest/open_launcher/>`_ for public modules and item-level documentation.
 
