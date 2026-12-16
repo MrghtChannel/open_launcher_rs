@@ -2,7 +2,7 @@
 
 The manifest API accepts the LocalCraft JSON envelope (`pack.name`, `pack.manifest.files`, and optional `pack.client`) and the versioned Open Launcher format. LocalCraft file hashes are recognized by encoded length: 40 hexadecimal characters use SHA-1 and 64 use SHA-256. Other lengths fail validation.
 
-```rust,no_run
+```rust
 use open_launcher::manifest::{Manifest, validate_manifest, verify_manifest, plan_update};
 use std::path::Path;
 

@@ -4,7 +4,7 @@
 
 Configure the cache directory and auth server, then enable the agent before launching:
 
-```rust,no_run
+```rust
 use open_launcher::authlib_injector::AuthlibInjectorConfig;
 use std::path::PathBuf;
 

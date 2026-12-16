@@ -8,7 +8,7 @@ Add `open_launcher` to your Cargo dependencies and enable Tokio's multithreaded 
 
 Pass the Java executable path in `LauncherConfig.java_executable`; `OPEN_LAUNCHER_JAVA_PATH` is a convention used by the examples, not read automatically by the library. You can change the path later with `set_java_executable`. The library does not search for or download a JRE.
 
-```rust,no_run
+```rust
 use open_launcher::{Launcher, LauncherConfig, version::Version};
 use open_launcher::auth::OfflineAuth;
 use tokio_util::sync::CancellationToken;
@@ -43,7 +43,7 @@ Subscribe to progress and runtime events with `Launcher::subscribe`. Pass a shar
 
 `InstanceManager` creates independent game directories under a root you choose. Pass each instance directory as `LauncherConfig.game_dir`:
 
-```rust,no_run
+```rust
 use open_launcher::instances::InstanceManager;
 
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {

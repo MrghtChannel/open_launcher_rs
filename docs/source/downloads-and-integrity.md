@@ -2,7 +2,7 @@
 
 The public `download` module exposes `DownloadManager`, `DownloadConfig`, and `DownloadTask`. A manager owns one reusable Reqwest client, limits concurrent requests, writes into a `.part` file, checks configured size and hashes, and renames a completed file into place.
 
-```rust,no_run
+```rust
 use open_launcher::download::{DownloadConfig, DownloadManager, DownloadTask};
 use open_launcher::runtime::CancellationToken;
 use std::{path::PathBuf, sync::Arc};

@@ -2,7 +2,7 @@
 
 The runtime starts the configured Java executable as a child process, streams stdout and stderr into launcher events, and exposes a `GameHandle` for state inspection and process control.
 
-```rust,no_run
+```rust
 # async fn example(launcher: &open_launcher::Launcher) -> Result<(), open_launcher::LaunchError> {
 let mut game = launcher.launch().await?;
 println!("Minecraft PID: {}", game.pid());
@@ -17,7 +17,7 @@ Use `GameHandle::stop` for a graceful shutdown request where supported, or `kill
 
 `Launcher::subscribe` returns a Tokio broadcast receiver. Subscribe before starting an operation to observe its initial events. The receiver has a finite buffer; if it falls behind, Tokio may report that messages were missed, so consumers should handle `Lagged` and `Closed` errors.
 
-```rust,no_run
+```rust
 use open_launcher::{Launcher, LauncherEvent};
 
 # async fn example(launcher: &Launcher) {
