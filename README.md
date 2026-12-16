@@ -1,5 +1,9 @@
 # Open Launcher
 
+Documentation: https://mrghtchannel.github.io/open_launcher_rs/
+
+The project is licensed under the MIT License. See [LICENSE](./LICENSE).
+
 Open Launcher is a package to install and launch modded and vanilla Minecraft instances totally automatically with Rust.
 
 ## Note about Java

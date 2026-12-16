@@ -1,2 +1,12 @@
 /target
 .agents
+
+# Sphinx documentation build output
+/docs/build/
+/docs/source/.doctrees/
+
+# Python tooling used to build the documentation
+__pycache__/
+*.py[cod]
+.venv/
+venv/

@@ -1,5 +1,7 @@
 # Open Launcher RS
 
-Open Launcher RS is a Rust library for installing Minecraft files and starting a game process. It leaves user interfaces, account services, Java installation, and application-specific distribution systems to the calling application.
+Open Launcher RS is a Rust library for installing vanilla and modded Minecraft instances and launching the game process. Java must already be installed; the calling application supplies its executable path. The library does not install Java or provide an account service, UI, or application-specific distribution backend.
 
-Use the [getting started guide](getting-started.md) for a minimal install and launch flow. The [Manifest System guide](manifest.md) covers build metadata and file verification. For complete item-level API docs, see [docs.rs](https://docs.rs/open_launcher/latest/open_launcher/).
+Use the [getting started guide](getting-started.md) for installation, Java selection, and isolated instances. The [Manifest System guide](manifest.md) explains build metadata and file verification. The [Runtime guide](runtime.md) covers process control and output events, and [authlib-injector](authlib-injector.md) describes optional Yggdrasil-compatible authentication routing. Browse the [examples directory](https://github.com/MrghtChannel/open_launcher_rs/tree/main/examples) for loader-specific samples.
+
+The project is distributed under the MIT License. Read the [license](../LICENSE) for its terms.

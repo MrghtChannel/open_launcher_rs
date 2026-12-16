@@ -16,6 +16,9 @@ Open Launcher RS is a Rust library for installing Minecraft files and starting a
    ../getting-started.md
    ../manifest.md
    ../runtime.md
+   ../authlib-injector.md
+   ../events-and-progress.md
+   ../downloads-and-integrity.md
 
 API reference
 -------------
